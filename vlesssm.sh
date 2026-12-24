@@ -307,8 +307,7 @@ check_update() {
 check_installed() {
     unset xray_core_version && [ -f "$dir/xray" ] && xray_core_version=$("$dir/xray" --version | awk '{print $2}' | head -n 1) || xray_core_version="未安装"
     unset xray_running
-    xray_pid=$(ps -ef | grep "xray" | grep -v "grep" | awk '{print $2}')
-    if [ ! -z "$xray_pid" ] && [ "$(ps -p $xray_pid)" > /dev/null ]; then
+    if systemctl is-active --quiet vlesssm_xray; then
         xray_running="运行中"
     else
         xray_running="未运行"
@@ -362,7 +361,11 @@ load_user_from_line() {
         unset user_traffic_limit
         user_port=$(echo -n "$1" | cut -d ' ' -f 1)
         user_name=$(echo -n "$1" | cut -d ' ' -f 2)
-        user_traffic_limit=$(echo -n "$1" | cut -d ' ' -f 3)
+        user_traffic_limit=$(echo -n "$1" | awk '{print $3}')
+        user_reset_day=$(echo -n "$1" | awk '{print $4}')
+        if ! [[ "$user_reset_day" =~ ^([1-9]|[12][0-9]|3[01])$ ]]; then
+            user_reset_day=1
+        fi
         user_hash=$(echo -n "$user_port$user_name" | md5sum | cut -d ' ' -f 1)
 
         if [ "$user_uuid_mode" = "1" ]; then
@@ -533,10 +536,11 @@ EOF
                 "decryption": "none"
             },
             "streamSettings": {
-                "network": "splithttp",
-                "splithttpSettings": {
+                "network": "xhttp",
+                "xhttpSettings": {
                     "path": "$user_path",
-                    "host": "$certificate_ip"
+                    "host": "$certificate_ip",
+                    "mode": "auto"
                 },
                 "security": "tls",
                 "tlsSettings": {
@@ -575,6 +579,17 @@ EOF
 }
 EOF
 
+    # 在替换正式配置前先让当前Xray校验，防止旧版本不支持XHTTP时覆盖可用配置。
+    if [ -x "$dir/xray" ]; then
+        if ! "$dir/xray" run -test -config "$dir/tmp_vlesssm_xray_config.json" >/dev/null 2>&1; then
+            echo "错误：当前Xray Core无法通过XHTTP配置校验，正式配置未替换。"
+            echo "请先在主菜单选择 6 更新Xray Core，再重新生成配置。"
+            "$dir/xray" run -test -config "$dir/tmp_vlesssm_xray_config.json" 2>&1
+            rm -f "$dir/tmp_vlesssm_xray_config.json"
+            return 1
+        fi
+    fi
+
     file1="$dir/vlesssm_xray_config.json"
     file2="$dir/tmp_vlesssm_xray_config.json"
     if [ -f "$file1" ] && [ -f "$file2" ]; then
@@ -582,13 +597,21 @@ EOF
         if [ $? != 0 ]; then
             rm -f "$file1"
             mv "$file2" "$file1"
-            [ "$xray_running" = "运行中" ] && service_restart
+            if [ "$xray_running" = "运行中" ]; then
+                service_restart
+            else
+                return 0
+            fi
         else
             rm -f "$file2"
         fi
     else
         mv "$file2" "$file1"
-        [ "$xray_running" = "运行中" ] && service_restart
+        if [ "$xray_running" = "运行中" ]; then
+                service_restart
+            else
+                return 0
+            fi
     fi
 }
 
@@ -616,16 +639,20 @@ EOF
     systemctl restart vlesssm_xray
 
     [ ! -f "/usr/sbin/iptables" ] && apt install -y iptables
+    ensure_port_open "$x_port" tcp
     while read line
     do
-        user_port=$(echo -n "$line" | cut -d ' ' -f 1)
+        [ -z "$line" ] && continue
+        user_port=$(echo -n "$line" | awk '{print $1}')
+        ensure_port_open "$user_port" udp
         add_traffic "$user_port"
     done < "$dir/user"
 
-    crontab -l | grep -q "bash $dir/vlesssm.sh cron"
-    [ $? -eq 1 ] && (crontab -l ; echo "*/5 * * * * bash $dir/vlesssm.sh cron") | crontab -
-    crontab -l | grep -q "bash $dir/vlesssm.sh monthly_cron"
-    [ $? -eq 1 ] && (crontab -l ; echo "1 0 1 * * bash $dir/vlesssm.sh monthly_cron") | crontab -
+    # 每5分钟累计流量；每天00:01检查每个用户各自的重置日。
+    crontab -l 2>/dev/null | grep -Fq "bash $dir/vlesssm.sh cron"
+    [ $? -eq 1 ] && (crontab -l 2>/dev/null; echo "*/5 * * * * bash $dir/vlesssm.sh cron") | crontab -
+    (crontab -l 2>/dev/null | grep -Fv "bash $dir/vlesssm.sh monthly_cron"; \
+        echo "1 0 * * * bash $dir/vlesssm.sh monthly_cron") | crontab -
 }
 
 service_stop() {
@@ -639,57 +666,173 @@ service_stop() {
     done < "$dir/user"
 }
 
+# 放行用户XHTTP端口。优先使用正在运行的防火墙管理器，避免重复添加规则。
+ensure_port_open() {
+    local port="$1"
+    local protocols="${2:-both}"
+    local changed=0
+    local proto
+
+    if ! [[ "$port" =~ ^[0-9]{1,5}$ ]] || [ "$port" -lt 1 ] || [ "$port" -gt 65535 ]; then
+        echo "警告：端口 $port 无效，跳过防火墙放行。"
+        return 1
+    fi
+
+    case "$protocols" in
+        tcp) protocols="tcp" ;;
+        udp) protocols="udp" ;;
+        both) protocols="tcp udp" ;;
+        *) echo "警告：不支持的协议类型 $protocols"; return 1 ;;
+    esac
+
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+        for proto in $protocols; do
+            ufw status 2>/dev/null | grep -Eq "(^|[[:space:]])${port}/${proto}([[:space:]]|$)" || {
+                ufw allow "${port}/${proto}" comment "vlesssm-user-${port}" >/dev/null || {
+                    echo "警告：UFW 无法放行 ${port}/${proto}。"
+                    return 1
+                }
+            }
+        done
+        echo "UFW：已检查端口 $port 的 $protocols 放行规则。"
+        return 0
+    fi
+
+    if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+        for proto in $protocols; do
+            firewall-cmd --permanent --query-port="${port}/${proto}" >/dev/null 2>&1 || {
+                firewall-cmd --permanent --add-port="${port}/${proto}" >/dev/null || {
+                    echo "警告：Firewalld 无法放行 ${port}/${proto}。"
+                    return 1
+                }
+                changed=1
+            }
+        done
+        [ "$changed" -eq 1 ] && firewall-cmd --reload >/dev/null
+        echo "Firewalld：已检查端口 $port 的 $protocols 放行规则。"
+        return 0
+    fi
+
+    if command -v iptables >/dev/null 2>&1; then
+        for proto in $protocols; do
+            if [ "$proto" = "tcp" ]; then
+                iptables -C INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null || {
+                    iptables -A INPUT -p tcp --dport "$port" -j ACCEPT || {
+                        echo "警告：iptables 无法添加 TCP $port 放行规则。"
+                        return 1
+                    }
+                    changed=1
+                }
+            else
+                iptables -C INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null || {
+                    iptables -A INPUT -p udp --dport "$port" -j ACCEPT || {
+                        echo "警告：iptables 无法添加 UDP $port 放行规则。"
+                        return 1
+                    }
+                    changed=1
+                }
+            fi
+        done
+        if [ "$changed" -eq 1 ] && command -v netfilter-persistent >/dev/null 2>&1; then
+            netfilter-persistent save >/dev/null 2>&1 || echo "警告：iptables规则已添加，但持久化保存失败。"
+        elif [ "$changed" -eq 1 ]; then
+            echo "提示：iptables 放行规则已添加；系统若重启，需由系统防火墙持久化服务保存这些规则。"
+        fi
+        echo "iptables：已检查端口 $port 的 $protocols 放行规则。"
+        return 0
+    fi
+
+    echo "警告：未检测到可用的 UFW、Firewalld 或 iptables，无法自动放行端口 $port。"
+    return 1
+}
+
+# 将计数规则插入链首，避免被前面的 ACCEPT/DROP 规则绕过。
 add_port_to_iptables() {
-    iptables -A INPUT -p tcp --dport $1 > /dev/null 2>&1
-    iptables -A OUTPUT -p tcp --sport $1 > /dev/null 2>&1
-    iptables -A INPUT -p udp --dport $1 > /dev/null 2>&1
-    iptables -A OUTPUT -p udp --sport $1 > /dev/null 2>&1
+    local port="$1"
+    iptables -I INPUT 1 -p tcp --dport "$port" 2>/dev/null
+    iptables -I OUTPUT 1 -p tcp --sport "$port" 2>/dev/null
+    iptables -I INPUT 1 -p udp --dport "$port" 2>/dev/null
+    iptables -I OUTPUT 1 -p udp --sport "$port" 2>/dev/null
 }
 
 delete_port_from_iptables() {
-    iptables -D INPUT -p tcp --dport $1 > /dev/null 2>&1
-    iptables -D OUTPUT -p tcp --sport $1 > /dev/null 2>&1
-    iptables -D INPUT -p udp --dport $1 > /dev/null 2>&1
-    iptables -D OUTPUT -p udp --sport $1 > /dev/null 2>&1
-    # 执行2次以排除潜在BUG
-    iptables -D INPUT -p tcp --dport $1 > /dev/null 2>&1
-    iptables -D OUTPUT -p tcp --sport $1 > /dev/null 2>&1
-    iptables -D INPUT -p udp --dport $1 > /dev/null 2>&1
-    iptables -D OUTPUT -p udp --sport $1 > /dev/null 2>&1
+    local port="$1"
+    while iptables -C INPUT -p tcp --dport "$port" 2>/dev/null; do iptables -D INPUT -p tcp --dport "$port" 2>/dev/null; done
+    while iptables -C OUTPUT -p tcp --sport "$port" 2>/dev/null; do iptables -D OUTPUT -p tcp --sport "$port" 2>/dev/null; done
+    while iptables -C INPUT -p udp --dport "$port" 2>/dev/null; do iptables -D INPUT -p udp --dport "$port" 2>/dev/null; done
+    while iptables -C OUTPUT -p udp --sport "$port" 2>/dev/null; do iptables -D OUTPUT -p udp --sport "$port" 2>/dev/null; done
+}
+
+iptables_port_bytes() {
+    local chain="$1" proto="$2" direction="$3" port="$4"
+    local proto_num
+    case "$proto" in
+        tcp) proto_num=6 ;;
+        udp) proto_num=17 ;;
+        *) echo 0; return ;;
+    esac
+
+    # iptables -nvx -L 中，协议列为数字：TCP=6，UDP=17。
+    # 只匹配本脚本建立的无 target 端口计数规则。
+    iptables -nvx -L "$chain" 2>/dev/null |
+        awk -v pn="$proto_num" -v p="$proto" -v d="$direction" -v n="$port" '
+            $3 == pn && $0 ~ p" "d":"n"([[:space:]]|$)" {
+                total += $2
+            }
+            END { print total + 0 }
+        '
 }
 
 add_traffic() {
-    [ ! -d "$dir/user_traffic" ] && mkdir "$dir/user_traffic"
-    if [ -f "$dir/user_traffic/$1" ]; then
-        previous_traffic=$(cat "$dir/user_traffic/$1")
-        [ "$previous_traffic" = "" ] && previous_traffic="0"
-    else
-        previous_traffic="0"
+    local port="$1" previous_traffic=0
+    local tcp_in=0 tcp_out=0 udp_in=0 udp_out=0 total=0
+
+    mkdir -p "$dir/user_traffic"
+    if [ -f "$dir/user_traffic/$port" ]; then
+        previous_traffic=$(cat "$dir/user_traffic/$port")
     fi
+    check_number "$previous_traffic" || previous_traffic=0
 
-    new_tcp_input_traffic=$(iptables -nvx -L INPUT | grep "tcp dpt:$1" | awk '{print $2}')
-    new_tcp_output_traffic=$(iptables -nvx -L OUTPUT | grep "tcp spt:$1" | awk '{print $2}')
-    new_udp_input_traffic=$(iptables -nvx -L INPUT | grep "udp dpt:$1" | awk '{print $2}')
-    new_udp_output_traffic=$(iptables -nvx -L OUTPUT | grep "udp spt:$1" | awk '{print $2}')
-    delete_port_from_iptables "$1"
-    add_port_to_iptables "$1"
-    check_number "$new_tcp_input_traffic"
-    [ $? -ne 0 ] && new_tcp_input_traffic=0
-    check_number "$new_tcp_output_traffic"
-    [ $? -ne 0 ] && new_tcp_output_traffic=0
-    check_number "$new_udp_input_traffic"
-    [ $? -ne 0 ] && new_udp_input_traffic=0
-    check_number "$new_udp_output_traffic"
-    [ $? -ne 0 ] && new_udp_output_traffic=0
+    tcp_in=$(iptables_port_bytes INPUT tcp dpt "$port")
+    tcp_out=$(iptables_port_bytes OUTPUT tcp spt "$port")
+    udp_in=$(iptables_port_bytes INPUT udp dpt "$port")
+    udp_out=$(iptables_port_bytes OUTPUT udp spt "$port")
 
-    total_traffic=$(( $previous_traffic + $new_tcp_input_traffic + $new_tcp_output_traffic + $new_udp_input_traffic + $new_udp_output_traffic ))
+    total=$((previous_traffic + tcp_in + tcp_out + udp_in + udp_out))
+    printf '%s\n' "$total" > "$dir/user_traffic/$port"
 
-    echo "$total_traffic" > "$dir/user_traffic/$1"
+    # 先累计旧计数，再重建规则；新规则从0开始计数。
+    delete_port_from_iptables "$port"
+    add_port_to_iptables "$port"
 }
 
 add_user() {
-    echo "$add_user_port $add_user_name $add_user_traffic_limit" >> "$dir/user"
+    echo "$add_user_port $add_user_name $add_user_traffic_limit $add_user_reset_day" >> "$dir/user"
+    ensure_port_open "$add_user_port" udp
     add_port_to_iptables "$add_user_port"
+
+    # 新增用户后重新生成并校验Xray配置。
+    check_installed
+
+    if [ "$xray_running" = "运行中" ]; then
+        if ! generate_xray_conf; then
+            echo "错误：新用户配置生成或重启失败，请检查Xray日志。"
+            return 1
+        fi
+
+        if systemctl is-active --quiet vlesssm_xray; then
+            echo "新用户配置已生成，Xray服务已正常运行。"
+        else
+            echo "警告：配置已生成，但Xray服务当前未正常运行，请检查服务状态。"
+            return 1
+        fi
+    else
+        if ! generate_xray_conf; then
+            echo "错误：新用户配置生成失败，请检查Xray配置和日志。"
+            return 1
+        fi
+        echo "Xray当前未运行，新用户配置已生成；启动服务后生效。"
+    fi
 }
 
 delete_user() {
@@ -700,6 +843,7 @@ delete_user() {
     delete_port_from_iptables "$user_port"
     rm -f "$dir/user_traffic/$user_port"
     rm -f "$dir/user_traffic/${user_port}_last_month"
+    rm -f "$dir/user_traffic/${user_port}_last_reset"
 }
 
 edit_user() {
@@ -718,7 +862,16 @@ edit_user() {
         check_number "$edit_user_traffic_limit"
         [ $? -eq 0 ] && break
     done
-    sed -i "${choose_an_option}a $user_port $edit_user_name $edit_user_traffic_limit" "$dir/user"
+    while :
+    do
+        read -p "每月流量重置日[1-31]，留空则保持 $user_reset_day: " edit_user_reset_day
+        [ -z "$edit_user_reset_day" ] && edit_user_reset_day=$user_reset_day
+        if [[ "$edit_user_reset_day" =~ ^([1-9]|[12][0-9]|3[01])$ ]]; then
+            break
+        fi
+        echo "请输入1到31之间的整数。"
+    done
+    sed -i "${choose_an_option}a $user_port $edit_user_name $edit_user_traffic_limit $edit_user_reset_day" "$dir/user"
     sed -i "${choose_an_option}d" "$dir/user"
 }
 
@@ -750,7 +903,7 @@ show_user_vless_config() {
     echo ""
     echo "$vless_link#vlesssm-$user_port"
     echo ""
-    echo "$vless_h3_link#vlesssm-$user_port%20%28SplitHTTP%20%2B%20HTTP%2F3%29"
+    echo "$vless_h3_link#vlesssm-$user_port%20%28XHTTP%20%2B%20HTTP%2F3%29"
     echo ""
     echo "以上是用户 $user_port:$user_name 的配置信息"
     echo "您可以通过使用网页浏览器访问以下地址来检测该用户是否可以正常连接: "
@@ -766,7 +919,7 @@ vless_link_generator() {
 }
 
 vless_h3_link_generator() {
-    vless_h3_link="vless://$user_uuid@$user_ip_port?encryption=none&type=splithttp&host=$certificate_ip&path=$user_path&security=tls&sni=$certificate_ip&alpn=h3"
+    vless_h3_link="vless://$user_uuid@$user_ip_port?encryption=none&type=xhttp&host=$certificate_ip&path=$user_path&mode=auto&security=tls&sni=$certificate_ip&alpn=h3"
 }
 
 main_do_option() {
@@ -849,13 +1002,22 @@ user_manager_do_option() {
             read -p "用户名(英数字)，直接回车默认user_$random_user_name: " add_user_name
             [ -z "$add_user_name" ] && add_user_name=user_$random_user_name
             add_user_name=$(echo -n "$add_user_name" | sed s/\ //g)
-            echo "请输入该用户月流量限制，每月1号重置，GB为单位，整数，输入0或者留空为不限制"
+            echo "请输入该用户月流量限制，GB为单位整数，输入0或者留空为不限制"
             while :
             do
                 read -p "用户月流量限制(GB为单位整数): " add_user_traffic_limit
                 [ -z "$add_user_traffic_limit" ] && add_user_traffic_limit=0
                 check_number "$add_user_traffic_limit"
                 [ $? -eq 0 ] && break
+            done
+            while :
+            do
+                read -p "该用户每月流量重置日[1-31]，直接回车默认1号: " add_user_reset_day
+                [ -z "$add_user_reset_day" ] && add_user_reset_day=1
+                if [[ "$add_user_reset_day" =~ ^([1-9]|[12][0-9]|3[01])$ ]]; then
+                    break
+                fi
+                echo "请输入1到31之间的整数。"
             done
             add_user
             ;;
@@ -992,20 +1154,20 @@ main_ui() {
 
 list_user() {
     count=0
-    output=" /用户端口/用户名/流量限制(GB)/已使用流量/上个月使用流量"
+    output=" /用户端口/用户名/流量限制(GB)/每月重置日/已使用流量/上个周期使用流量"
     while read line
     do
         let count++
         load_user_from_line "$line" 3
         if [ $m_traffic_unit = "bytes" ]; then
             output="$output
-$count)/$user_port/$user_name/$user_traffic_limit/$user_traffic_in_bytes bytes/$user_traffic_last_month_in_bytes bytes"
+$count)/$user_port/$user_name/$user_traffic_limit/$user_reset_day号/$user_traffic_in_bytes bytes/$user_traffic_last_month_in_bytes bytes"
         elif [ $m_traffic_unit = "gb" ]; then
             output="$output
-$count)/$user_port/$user_name/$user_traffic_limit/$user_traffic_in_gb GB/$user_traffic_last_month_in_gb GB"
+$count)/$user_port/$user_name/$user_traffic_limit/$user_reset_day号/$user_traffic_in_gb GB/$user_traffic_last_month_in_gb GB"
         else
             output="$output
-$count)/$user_port/$user_name/$user_traffic_limit/$user_traffic_in_mb MB/$user_traffic_last_month_in_mb MB"
+$count)/$user_port/$user_name/$user_traffic_limit/$user_reset_day号/$user_traffic_in_mb MB/$user_traffic_last_month_in_mb MB"
         fi
     done < "$dir/user"
     [ ! -f "/usr/bin/column" ] && apt install -y bsdmainutils
@@ -1350,13 +1512,55 @@ case "$1" in
         fi
     ;;
     monthly_cron)
+        [ ! -f "$dir/config" ] && exit 1
+        load_config
+        check_installed
+        mkdir -p "$dir/user_traffic"
+
+        current_month=$(date +%Y-%m)
+        current_day=$(date +%-d)
+        last_day_of_month=$(date -d "$(date +%Y-%m-01) +1 month -1 day" +%-d)
+
         while read line
         do
-            user_port=$(echo -n "$line" | cut -d ' ' -f 1)
-            add_traffic "$user_port"
-            rm -f "$dir/user_traffic/${user_port}_last_month"
-            mv "$dir/user_traffic/$user_port" "$dir/user_traffic/${user_port}_last_month"
+            [ -z "$line" ] && continue
+            user_port=$(echo -n "$line" | awk '{print $1}')
+            reset_day=$(echo -n "$line" | awk '{print $4}')
+            if ! [[ "$reset_day" =~ ^([1-9]|[12][0-9]|3[01])$ ]]; then
+                reset_day=1
+            fi
+
+            effective_reset_day=$reset_day
+            [ "$effective_reset_day" -gt "$last_day_of_month" ] && effective_reset_day=$last_day_of_month
+
+            last_reset_file="$dir/user_traffic/${user_port}_last_reset"
+            last_reset_month=""
+            [ -f "$last_reset_file" ] && last_reset_month=$(cat "$last_reset_file")
+
+            # 首次启用本功能时，若本月重置日已经过去且没有历史标记，
+            # 只建立本月标记，不立即清空旧用户正在累计的流量。
+            if [ -z "$last_reset_month" ] && [ "$current_day" -gt "$effective_reset_day" ]; then
+                echo "$current_month" > "$last_reset_file"
+                continue
+            fi
+
+            # 若 VPS 在重置日停机，恢复后会补执行；同一自然月最多执行一次。
+            if [ "$current_day" -ge "$effective_reset_day" ] && [ "$last_reset_month" != "$current_month" ]; then
+                # 运行中先结算iptables计数；停止状态下保留已经累计到文件中的值。
+                if [ "$xray_running" = "运行中" ]; then
+                    add_traffic "$user_port"
+                fi
+
+                [ -f "$dir/user_traffic/$user_port" ] || echo 0 > "$dir/user_traffic/$user_port"
+                cp -f "$dir/user_traffic/$user_port" "$dir/user_traffic/${user_port}_last_month"
+                echo 0 > "$dir/user_traffic/$user_port"
+                echo "$current_month" > "$last_reset_file"
+                echo "用户 $user_port 已在每月 $effective_reset_day 日完成流量重置。"
+            fi
         done < "$dir/user"
+
+        # 若用户因达到月流量限制而被禁用，重置后重新生成配置以恢复用户。
+        [ "$xray_running" = "运行中" ] && generate_xray_conf
     ;;
     *)
         echo "+----------------------------------+" &&
@@ -1365,6 +1569,10 @@ case "$1" in
         echo "|        2023-10-10 v1.0.0         |" &&
         echo "|     追加 vless+splithttp+h3      |" &&
         echo "|        2024-09-09 v2.0.0         |" &&
+        echo "|            修正流量统计          |" &&
+        echo "|        2026-12-24 v3.0.1         |" &&
+        echo "|  修改xhttp输出，定制流量重置日期 |" &&
+        echo "|        2026-12-24 v3.0.2         |" &&
         echo "+----------------------------------+"
         [ ! -f "$dir/config" ] && first_time_run
         [ -f "$dir/config" ] && main_ui
